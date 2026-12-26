@@ -10,16 +10,24 @@ credential/PII desensitization on all exported files.
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 from datetime import datetime, timedelta, timezone
 import getpass
+import gzip
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import socket
+import struct
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -27,6 +35,9 @@ SCHEMA_VERSION = "flowset.collected-playlist/v1"
 PLAYABLE_SWITCH_BIT = 0x01000000
 NETEASE_BATCH_SIZE = 400
 QQ_PAGE_SIZE = 500
+DEFAULT_LINK_VERIFY_SAMPLE = 5
+NETEASE_FAVORITES_ENTRY_URL = "https://music.163.com/#/my/"
+QQ_FAVORITES_ENTRY_URL = "https://y.qq.com/n/ryqq/profile/like/song"
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -791,7 +802,11 @@ def _normalize_qq_track(order: int, song: Mapping[str, Any]) -> dict[str, Any]:
     else:
         availability = "free"
 
-    song_url = f"https://y.qq.com/n/ryqq_v2/songDetail/{mid}" if mid else (f"https://y.qq.com/n/ryqq/songDetail/{num_id}" if num_id else "")
+    song_url = (
+        f"https://y.qq.com/n/ryqq_v2/songDetail/{mid}"
+        if mid
+        else (f"https://y.qq.com/n/ryqq_v2/songDetail/{num_id}" if num_id else "")
+    )
 
     return {
         "order": order,
@@ -1017,9 +1032,15 @@ def collect_from_raw_json(
     if doc.get("schemaVersion") == SCHEMA_VERSION:
         return dict(doc)
 
+    page_declared = doc.get("pageDeclaredCount")
+    raw_auth_mode = "browser_logged_in" if page_declared is not None else "offline_raw_json"
+
     # QQ Music fcg_ucc_getcdinfo_byids_cp.fcg dump (`cdlist[0].songlist`)
     if isinstance(doc.get("cdlist"), list) and doc["cdlist"]:
-        return _collect_from_qq_cd_object(doc["cdlist"][0], auth_mode="offline_raw_json", max_tracks=max_tracks)
+        out_doc = _collect_from_qq_cd_object(doc["cdlist"][0], auth_mode=raw_auth_mode, max_tracks=max_tracks)
+        if page_declared is not None:
+            out_doc["playlist"]["pageDeclaredTrackCount"] = int(page_declared)
+        return out_doc
 
     # QQ Music aiDissInfo dump (`req.data.songlist`)
     req_data = ((doc.get("req") or {}).get("data")) if isinstance(doc.get("req"), Mapping) else None
@@ -1027,13 +1048,16 @@ def collect_from_raw_json(
         dirinfo = req_data.get("dirinfo") or {}
         merged = {
             **dirinfo,
-            "disstid": dirinfo.get("id") or "",
-            "dissname": dirinfo.get("title") or "",
+            "disstid": dirinfo.get("id") or "201",
+            "dissname": dirinfo.get("title") or "我喜欢",
             "total_song_num": req_data.get("total_song_num") or dirinfo.get("songnum") or 0,
             "songlist": req_data.get("songlist") or [],
             "tags": dirinfo.get("tag") or [],
         }
-        return _collect_from_qq_cd_object(merged, auth_mode="offline_raw_json", max_tracks=max_tracks)
+        out_doc = _collect_from_qq_cd_object(merged, auth_mode=raw_auth_mode, max_tracks=max_tracks)
+        if page_declared is not None:
+            out_doc["playlist"]["pageDeclaredTrackCount"] = int(page_declared)
+        return out_doc
 
     # NetEase playlist detail dump (`playlist.tracks`)
     if isinstance(doc.get("playlist"), Mapping):
@@ -1044,20 +1068,58 @@ def collect_from_raw_json(
         is_fav = special_type == 5 or raw_name == "我喜欢的音乐" or raw_name.endswith("喜欢的音乐")
         pl_name = "我喜欢的音乐" if (is_fav and not keep_raw_title and raw_name.endswith("喜欢的音乐")) else raw_name
         priv_map = {str(p.get("id")): p for p in (doc.get("privileges") or []) if isinstance(p, Mapping) and p.get("id")}
-        at_map = {str(x.get("id")): x.get("at") for x in (pl.get("trackIds") or []) if isinstance(x, Mapping) and x.get("id")}
+        track_id_items = [x for x in (pl.get("trackIds") or []) if isinstance(x, Mapping) and x.get("id")]
+        at_map = {str(x.get("id")): x.get("at") for x in track_id_items}
         raw_tracks = [t for t in (pl.get("tracks") or doc.get("songs") or []) if isinstance(t, Mapping)]
         warnings: list[str] = []
-        if max_tracks and max_tracks > 0 and len(raw_tracks) > max_tracks:
-            warnings.append(f"按 --max-tracks={max_tracks} 截断。")
-            raw_tracks = raw_tracks[:max_tracks]
-        tracks = [
-            _normalize_netease_track(i, s, priv_map.get(str(s.get("id")), {}), added_at_ms=at_map.get(str(s.get("id"))))
-            for i, s in enumerate(raw_tracks, start=1)
-        ]
+        if track_id_items and raw_tracks:
+            song_by_id = {str(s.get("id")): s for s in raw_tracks if s.get("id") is not None}
+            ordered_ids = [str(x.get("id")) for x in track_id_items]
+            if max_tracks and max_tracks > 0 and len(ordered_ids) > max_tracks:
+                warnings.append(f"按 --max-tracks={max_tracks} 截断。")
+                ordered_ids = ordered_ids[:max_tracks]
+            tracks = []
+            for i, sid in enumerate(ordered_ids, start=1):
+                sobj = song_by_id.get(sid)
+                if sobj is not None:
+                    tracks.append(_normalize_netease_track(i, sobj, priv_map.get(sid, {}), added_at_ms=at_map.get(sid)))
+                else:
+                    tracks.append(
+                        {
+                            "order": i,
+                            "id": sid,
+                            "songId": sid,
+                            "numericId": sid,
+                            "platform": "netease",
+                            "title": f"已下架或不可见曲目 ({sid})",
+                            "subtitle": "",
+                            "artist": "未知歌手",
+                            "artists": [],
+                            "album": "",
+                            "albumId": "",
+                            "duration": 0,
+                            "releaseDate": "",
+                            "releaseYear": None,
+                            "url": f"https://music.163.com/#/song?id={sid}",
+                            "playable": False,
+                            "availability": "unavailable_deleted",
+                            "importLine": "",
+                            "addedAt": _epoch_ms_to_timestamp_iso(at_map.get(sid)),
+                            "platformMeta": {"neteaseFee": 0, "neteaseStatus": -404},
+                        }
+                    )
+        else:
+            if max_tracks and max_tracks > 0 and len(raw_tracks) > max_tracks:
+                warnings.append(f"按 --max-tracks={max_tracks} 截断。")
+                raw_tracks = raw_tracks[:max_tracks]
+            tracks = [
+                _normalize_netease_track(i, s, priv_map.get(str(s.get("id")), {}), added_at_ms=at_map.get(str(s.get("id"))))
+                for i, s in enumerate(raw_tracks, start=1)
+            ]
         declared = int(pl.get("trackCount") or len(tracks))
         if declared > len(tracks) and not (max_tracks and max_tracks > 0):
             warnings.append(f"离线原始 JSON 仅内联了 {len(tracks)}/{declared} 首完整曲目。")
-        return _wrap_collection_doc(
+        out_doc = _wrap_collection_doc(
             platform="netease",
             playlist_id=pid,
             playlist_name=pl_name,
@@ -1066,10 +1128,13 @@ def collect_from_raw_json(
             description=clean_text(pl.get("description") or ""),
             tags=[clean_text(t) for t in (pl.get("tags") or []) if clean_text(t)],
             declared_count=declared,
-            auth_mode="offline_raw_json",
+            auth_mode=raw_auth_mode,
             warnings=warnings,
             tracks=tracks,
         )
+        if page_declared is not None:
+            out_doc["playlist"]["pageDeclaredTrackCount"] = int(page_declared)
+        return out_doc
 
     raise PlaylistCollectorError("无法识别该本地 JSON 文件格式（既不是 QQ 音乐歌单响应，也不是网易云歌单响应）。")
 
@@ -1209,12 +1274,712 @@ def _load_local_cookie(
     return parse_cookie_input(raw, platform=platform)
 
 
+# ---------------------------------------------------------------------------
+# Completeness Check, Song Link Spot-Check, Browser Scan-Login & Auto-Return
+# ---------------------------------------------------------------------------
+
+_NETEASE_SONG_URL_RE = re.compile(r"^https://music\.163\.com/(?:#/)?song\?id=(\d+)$")
+_QQ_SONG_URL_RE = re.compile(r"^https://y\.qq\.com/n/ryqq(?:_v2)?/songDetail/([A-Za-z0-9]+)$")
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>([^<]*)</title>", re.IGNORECASE)
+
+
+def verify_collection_completeness(
+    doc: dict[str, Any],
+    *,
+    page_declared_count: int | None = None,
+    max_tracks: int = 0,
+) -> dict[str, Any]:
+    """Compare web-page visible count, API declared count, and actual exported track count."""
+    pl = doc.setdefault("playlist", {})
+    tracks = list(doc.get("tracks") or [])
+    exported = len(tracks)
+    api_declared = int(pl.get("declaredTrackCount") or exported)
+    eff_page = page_declared_count if page_declared_count is not None else pl.get("pageDeclaredTrackCount")
+    page_cnt = int(eff_page) if (eff_page is not None and int(eff_page) > 0) else None
+    if page_cnt is not None:
+        pl["pageDeclaredTrackCount"] = page_cnt
+
+    candidates = [x for x in (api_declared, page_cnt or 0) if x > 0]
+    expected_full = max(candidates) if candidates else exported
+    target_expected = min(expected_full, max_tracks) if (max_tracks and max_tracks > 0) else expected_full
+    missing = max(0, target_expected - exported)
+    is_complete = missing == 0
+    pl["exportedTrackCount"] = exported
+    pl["isComplete"] = is_complete
+
+    if not is_complete:
+        warnings = list(pl.get("warnings") or [])
+        page_label = f"页面显示 {page_cnt} 首 / " if page_cnt is not None else ""
+        msg = f"完整性校验提示：{page_label}接口声明 {api_declared} 首，实际采集 {exported} 首（相差 {missing} 首）。"
+        if not any("页面显示" in w or "相差" in w for w in warnings):
+            warnings.append(msg)
+            pl["warnings"] = warnings
+
+    result = {
+        "status": "pass" if is_complete else "partial_warning",
+        "pageDeclaredCount": page_cnt,
+        "apiDeclaredCount": api_declared,
+        "exportedTrackCount": exported,
+        "expectedTrackCount": target_expected,
+        "missingCount": missing,
+        "isComplete": is_complete,
+    }
+    pl.setdefault("verification", {})["completeness"] = result
+    return result
+
+
+def _default_cookie_free_html_fetcher(url: str, headers: dict[str, str]) -> tuple[int, str]:
+    opener = urllib.request.build_opener()
+    safe_headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
+    req = urllib.request.Request(url, headers=safe_headers, method="GET")
+    with opener.open(req, timeout=10) as resp:
+        status = int(getattr(resp, "status", 200) or 200)
+        body = resp.read(65536).decode("utf-8", errors="ignore")
+        return status, body
+
+
+def _is_valid_song_ssr_page(platform: str, status: int, html_text: str) -> tuple[bool, str]:
+    if status < 200 or status >= 400:
+        return False, f"HTTP {status}"
+    m = _HTML_TITLE_RE.search(html_text or "")
+    page_title = clean_text(m.group(1) if m else "")
+    if platform == "netease":
+        # Valid NetEase SSR song page title: "<曲名> - <歌手> - 单曲 - 网易云音乐"; dead ID returns bare "网易云音乐"
+        if "网易云音乐" in page_title and ("单曲" in page_title or " - " in page_title) and page_title != "网易云音乐":
+            return True, page_title
+        return False, page_title or "empty_title"
+    if platform == "qq":
+        # Valid QQ Music ryqq_v2 SSR title: "<曲名> - <歌手> - QQ音乐-..."; dead MID returns " -  - QQ音乐-..."
+        if "QQ音乐" in page_title:
+            prefix = page_title.split("QQ音乐", 1)[0]
+            stripped_prefix = re.sub(r"[\s\-·_]+", "", prefix)
+            if stripped_prefix:
+                return True, page_title
+        return False, page_title or "empty_qq_song_slot"
+    return status == 200, page_title
+
+
+def verify_track_links(
+    doc: dict[str, Any],
+    *,
+    sample_size: int = DEFAULT_LINK_VERIFY_SAMPLE,
+    html_fetcher: Callable[[str, dict[str, str]], tuple[int, str]] | None = None,
+) -> dict[str, Any]:
+    """Verify 100% track direct-link formatting and run a cookie-free HTTP SSR spot-check."""
+    platform = str(doc.get("platform") or "").strip().lower()
+    pl = doc.setdefault("playlist", {})
+    tracks = list(doc.get("tracks") or [])
+    total = len(tracks)
+
+    format_valid = 0
+    for tr in tracks:
+        u = str(tr.get("url") or "").strip()
+        if platform == "netease" and _NETEASE_SONG_URL_RE.match(u):
+            format_valid += 1
+        elif platform == "qq" and _QQ_SONG_URL_RE.match(u):
+            format_valid += 1
+
+    if sample_size <= 0 or total == 0:
+        res = {
+            "status": "skipped" if sample_size <= 0 else ("pass" if format_valid == total else "warn"),
+            "totalTracks": total,
+            "formatValidCount": format_valid,
+            "sampledCount": 0,
+            "reachableCount": 0,
+            "samples": [],
+        }
+        pl.setdefault("verification", {})["linkSpotCheck"] = res
+        return res
+
+    playable_pool = [t for t in tracks if t.get("playable", True) and str(t.get("url") or "").strip()]
+    pool = playable_pool if playable_pool else [t for t in tracks if str(t.get("url") or "").strip()]
+    k = min(sample_size, len(pool))
+    if k <= 1:
+        chosen = pool[:k]
+    else:
+        indices = sorted({int(round(i * (len(pool) - 1) / (k - 1))) for i in range(k)})
+        chosen = [pool[idx] for idx in indices]
+
+    fetcher = html_fetcher or _default_cookie_free_html_fetcher
+    referer = "https://music.163.com/" if platform == "netease" else "https://y.qq.com/"
+    probe_headers = {"User-Agent": BROWSER_UA, "Referer": referer}
+
+    samples: list[dict[str, Any]] = []
+    reachable = 0
+    for tr in chosen:
+        raw_url = str(tr.get("url") or "").strip()
+        probe_url = raw_url
+        if platform == "netease":
+            m_ne = _NETEASE_SONG_URL_RE.match(raw_url)
+            if m_ne:
+                probe_url = f"https://music.163.com/song?id={m_ne.group(1)}"
+        elif platform == "qq":
+            m_qq = _QQ_SONG_URL_RE.match(raw_url)
+            if m_qq:
+                probe_url = f"https://y.qq.com/n/ryqq_v2/songDetail/{m_qq.group(1)}"
+
+        try:
+            http_status, html_body = fetcher(probe_url, dict(probe_headers))
+            ok, page_title = _is_valid_song_ssr_page(platform, http_status, html_body)
+        except Exception as exc:
+            http_status = 0
+            ok = False
+            page_title = str(exc)[:120]
+
+        if ok:
+            reachable += 1
+        samples.append(
+            {
+                "order": int(tr.get("order") or 0),
+                "songId": str(tr.get("songId") or tr.get("id") or ""),
+                "title": str(tr.get("title") or ""),
+                "url": raw_url,
+                "httpStatus": http_status,
+                "ok": ok,
+                "resolvedTitle": page_title[:80],
+            }
+        )
+
+    all_good = (format_valid == total) and (reachable == len(samples))
+    res = {
+        "status": "pass" if all_good else "warn",
+        "totalTracks": total,
+        "formatValidCount": format_valid,
+        "sampledCount": len(samples),
+        "reachableCount": reachable,
+        "samples": samples,
+    }
+    pl.setdefault("verification", {})["linkSpotCheck"] = res
+    return res
+
+
+def build_browser_extract_js(platform: str) -> str:
+    """Return a self-contained, read-only browser JS snippet that pulls logged-in favorites & strips PII in-page."""
+    plat = (platform or "").strip().lower()
+    if plat == "netease":
+        return """(async () => {
+  const ifr = document.getElementById('g_iframe');
+  const doc = (ifr && ifr.contentDocument) ? ifr.contentDocument : document;
+  const cntEl = doc.getElementById('playlist-track-count') || doc.querySelector('#flag_trackCount');
+  const pageDeclaredCount = cntEl ? parseInt(cntEl.textContent.trim(), 10) || null : null;
+  const accResp = await fetch('/api/nuser/account/get', { method: 'POST', credentials: 'include' });
+  const acc = await accResp.json();
+  const uid = (acc.account && acc.account.id) || (acc.profile && acc.profile.userId);
+  if (!uid) throw new Error('尚未检测到网易云音乐网页登录状态，请先扫码登录。');
+  const upResp = await fetch('/api/user/playlist/', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'uid=' + encodeURIComponent(String(uid)) + '&limit=30&offset=0'
+  });
+  const up = await upResp.json();
+  const fav = (up.playlist || []).find(p => Number(p.specialType) === 5) || (up.playlist || [])[0];
+  if (!fav) throw new Error('未找到「我喜欢的音乐」歌单。');
+  const dtResp = await fetch('/api/v6/playlist/detail', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'id=' + encodeURIComponent(String(fav.id)) + '&n=0&s=0'
+  });
+  const dt = await dtResp.json();
+  const pl = dt.playlist || {};
+  const cleanTrackIds = (pl.trackIds || []).map(x => ({ id: x.id, at: x.at || null }));
+  const songMap = new Map((pl.tracks || []).map(s => [String(s.id), s]));
+  const privMap = new Map((dt.privileges || []).map(p => [String(p.id), p]));
+  const missing = cleanTrackIds.map(x => String(x.id)).filter(id => !songMap.has(id));
+  for (let i = 0; i < missing.length; i += 400) {
+    const chunk = missing.slice(i, i + 400).map(id => ({ id: Number(id) || id }));
+    const sdResp = await fetch('/api/v3/song/detail', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'c=' + encodeURIComponent(JSON.stringify(chunk))
+    });
+    const sd = await sdResp.json();
+    for (const s of (sd.songs || [])) songMap.set(String(s.id), s);
+    for (const p of (sd.privileges || [])) privMap.set(String(p.id), p);
+  }
+  return {
+    code: 200,
+    pageDeclaredCount,
+    playlist: {
+      id: pl.id,
+      name: '我喜欢的音乐',
+      specialType: 5,
+      trackCount: pl.trackCount || cleanTrackIds.length,
+      trackIds: cleanTrackIds,
+      tracks: Array.from(songMap.values()),
+      tags: pl.tags || [],
+      description: ''
+    },
+    privileges: Array.from(privMap.values())
+  };
+})()"""
+    if plat == "qq":
+        return """(async () => {
+  const init = window.__INITIAL_DATA__ || {};
+  const tabMatch = (document.body ? document.body.innerText : '').match(/歌曲\\s*(\\d+)/);
+  const pageDeclaredCount = tabMatch ? parseInt(tabMatch[1], 10) : (init.totalNum || (init.detail && init.detail.songnum) || null);
+  const cMap = {};
+  for (const part of (document.cookie || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) cMap[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+  }
+  const authKey = cMap.qm_keyst || cMap.qqmusic_key || cMap.p_skey || cMap.skey || '';
+  const uinRaw = cMap.wxuin || cMap.uin || cMap.p_uin || cMap.o_cookie || '';
+  const uinDigits = uinRaw.replace(/\\D+/g, '');
+  const euin = cMap.euin || (new URLSearchParams(location.search).get('uin')) || '';
+  if (!authKey && !uinDigits && !euin) throw new Error('尚未检测到 QQ 音乐网页登录状态，请先扫码登录。');
+  let gtk = 5381;
+  for (let i = 0; i < authKey.length; i++) gtk += (gtk << 5) + authKey.charCodeAt(i);
+  gtk = gtk & 0x7fffffff;
+  const comm = { ct: 24, cv: 10000, format: 'json', g_tk: gtk };
+  if (authKey) comm.authst = authKey;
+  if (uinDigits) comm.uin = uinDigits.length < 16 ? Number(uinDigits) : uinDigits;
+  comm.tmeLoginType = (cMap.wxuin || authKey.startsWith('W_X_')) ? '1' : '2';
+  const baseParam = { disstid: 0, dirid: 201, tag: 1, userinfo: 1 };
+  if (euin) baseParam.enc_host_uin = euin;
+  else if (comm.uin) baseParam.host_uin = comm.uin;
+  const allSongs = [];
+  let total = 0;
+  let dirId = 201;
+  let begin = 0;
+  while (true) {
+    const payload = {
+      comm,
+      req: { module: 'music.srfDissInfo.aiDissInfo', method: 'uniform_get_Dissinfo', param: Object.assign({}, baseParam, { song_begin: begin, song_num: 500 }) }
+    };
+    const r = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify(payload)
+    });
+    const j = await r.json();
+    const block = j.req || {};
+    if (Number(block.code) !== 0) throw new Error('QQ 音乐我喜欢接口返回异常 code=' + block.code);
+    const data = block.data || {};
+    if (begin === 0) {
+      total = Number(data.total_song_num || (data.dirinfo && data.dirinfo.songnum) || 0);
+      if (data.dirinfo && data.dirinfo.id) dirId = data.dirinfo.id;
+    }
+    const batch = data.songlist || [];
+    if (!batch.length) break;
+    allSongs.push(...batch);
+    begin += batch.length;
+    if (batch.length < 500 || (total > 0 && allSongs.length >= total)) break;
+  }
+  return {
+    pageDeclaredCount,
+    req: {
+      code: 0,
+      data: {
+        total_song_num: total || allSongs.length,
+        dirinfo: { id: dirId, dirid: 201, title: '我喜欢', songnum: total || allSongs.length, desc: '', tag: [] },
+        songlist: allSongs
+      }
+    }
+  };
+})()"""
+    raise PlaylistCollectorError(f"不支持的平台参数：{platform!r}（仅支持 netease 或 qq）。")
+
+
+class _MiniCDPClient:
+    """Minimal RFC 6455 localhost WebSocket client for Chrome DevTools Protocol (Python stdlib only)."""
+
+    def __init__(self, ws_url: str) -> None:
+        u = urllib.parse.urlsplit(ws_url)
+        self.sock = socket.create_connection((u.hostname or "127.0.0.1", int(u.port or 9222)), timeout=15)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {u.hostname}:{u.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(handshake.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise PlaylistCollectorError("无法连接本地浏览器调试端口。")
+            buf += chunk
+        self._buf = buf.split(b"\r\n\r\n", 1)[1]
+        self._msg_id = 0
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("本地浏览器窗口已关闭。")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def call(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        self._msg_id += 1
+        cid = self._msg_id
+        data = json.dumps({"id": cid, "method": method, "params": dict(params or {})}).encode("utf-8")
+        hdr = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", n))
+        mask = os.urandom(4)
+        hdr.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes(hdr) + masked)
+
+        while True:
+            b1, b2 = self._recv_exact(2)
+            opcode = b1 & 0x0F
+            is_masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            frame_mask = self._recv_exact(4) if is_masked else b""
+            payload = self._recv_exact(length)
+            if is_masked:
+                payload = bytes(b ^ frame_mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x8:
+                raise EOFError("浏览器窗口已关闭。")
+            if opcode == 0x9:
+                self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+                continue
+            if opcode == 0x1:
+                msg = json.loads(payload.decode("utf-8"))
+                if msg.get("id") == cid:
+                    if "error" in msg:
+                        raise PlaylistCollectorError(f"浏览器执行异常：{msg['error']}")
+                    return dict(msg.get("result") or {})
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _find_local_chromium_binary(explicit_path: str | None = None) -> str:
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.is_file():
+            return str(p)
+        raise PlaylistCollectorError(f"指定的浏览器路径不存在：{explicit_path}")
+
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        for env_name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            root = os.environ.get(env_name)
+            if root:
+                rp = Path(root)
+                candidates.extend(
+                    [
+                        rp / "Google" / "Chrome" / "Application" / "chrome.exe",
+                        rp / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                        rp / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                    ]
+                )
+    elif sys.platform == "darwin":
+        for app_root in (Path("/Applications"), Path.home() / "Applications"):
+            candidates.extend(
+                [
+                    app_root / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome",
+                    app_root / "Microsoft Edge.app" / "Contents" / "MacOS" / "Microsoft Edge",
+                    app_root / "Brave Browser.app" / "Contents" / "MacOS" / "Brave Browser",
+                    app_root / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+                ]
+            )
+    for bin_name in ("google-chrome", "google-chrome-stable", "microsoft-edge", "chromium", "chromium-browser", "brave-browser", "chrome", "msedge"):
+        found = shutil.which(bin_name)
+        if found:
+            candidates.append(Path(found))
+
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    raise PlaylistCollectorError(
+        "未检测到本机 Chrome / Edge / Brave / Chromium 浏览器。可使用 --browser-path 指定浏览器路径，或改用歌单分享链接兜底模式。"
+    )
+
+
+def collect_via_browser_login(
+    platform: str,
+    *,
+    max_tracks: int = 0,
+    keep_raw_title: bool = False,
+    login_timeout_sec: int = 300,
+    browser_path: str | None = None,
+) -> tuple[dict[str, Any], list[str], int | None]:
+    """Open NetEase / QQ Music web interface in an ephemeral browser profile, wait for QR scan login,
+    enter the fixed 'My Favorites' entry, collect all tracks in memory, and immediately wipe the temp profile.
+    """
+    plat = (platform or "").strip().lower()
+    if plat not in ("netease", "qq"):
+        raise PlaylistCollectorError("使用 --browser-login 时，请通过 --platform netease 或 --platform qq 指定平台。")
+
+    browser_bin = _find_local_chromium_binary(browser_path)
+    entry_url = NETEASE_FAVORITES_ENTRY_URL if plat == "netease" else QQ_FAVORITES_ENTRY_URL
+    plat_zh = "网易云音乐" if plat == "netease" else "QQ 音乐"
+    fav_zh = "我喜欢的音乐" if plat == "netease" else "我喜欢"
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    sock.close()
+
+    tmp_profile = tempfile.mkdtemp(prefix="flowset_ephemeral_login_")
+    proc: subprocess.Popen[bytes] | None = None
+    cdp: _MiniCDPClient | None = None
+    try:
+        proc = subprocess.Popen(
+            [
+                browser_bin,
+                f"--remote-debugging-port={port}",
+                f"--remote-allow-origins=http://127.0.0.1:{port}",
+                f"--user-data-dir={tmp_profile}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--new-window",
+                entry_url,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        ws_url = ""
+        target_domain = "163.com" if plat == "netease" else "qq.com"
+        matched_domain_tab = False
+        for _ in range(40):
+            if proc.poll() is not None:
+                raise PlaylistCollectorError("临时登录浏览器启动后立即退出，请重试或改用歌单链接兜底模式。")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as resp:
+                    tabs = json.loads(resp.read().decode("utf-8"))
+                page_tabs = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                domain_tabs = [t for t in page_tabs if target_domain in str(t.get("url") or "").lower()]
+                if domain_tabs:
+                    ws_url = str(domain_tabs[0]["webSocketDebuggerUrl"])
+                    matched_domain_tab = True
+                    break
+                if page_tabs:
+                    ws_url = str(page_tabs[0]["webSocketDebuggerUrl"])
+            except Exception:
+                pass
+            time.sleep(0.25)
+
+        if not ws_url:
+            raise PlaylistCollectorError("未能连接本地浏览器窗口调试接口，请关闭多余弹窗后重试。")
+
+        cdp = _MiniCDPClient(ws_url)
+        if not matched_domain_tab:
+            cdp.call("Page.navigate", {"url": entry_url})
+        print(
+            f"\n[扫码登录] 已打开 {plat_zh} 网页固定入口（{entry_url}）。\n"
+            f"  -> 请在弹出的浏览器窗口中扫码登录（无需把私密歌单改公开；采完自动关闭窗口并彻底销毁临时会话，绝不留存 Cookie）...",
+            file=sys.stderr,
+        )
+
+        if plat == "netease":
+            try:
+                time.sleep(1.2)
+                cdp.call(
+                    "Runtime.evaluate",
+                    {"expression": "try { if (typeof top.login === 'function') top.login(); } catch (e) {}"},
+                )
+            except Exception:
+                pass
+
+        cookie_urls = ["https://music.163.com"] if plat == "netease" else ["https://y.qq.com", "https://u.y.qq.com"]
+        deadline = time.time() + max(15, int(login_timeout_sec))
+        cookie_map: dict[str, str] = {}
+        logged_in = False
+
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise PlaylistCollectorError("浏览器窗口在完成扫码登录前被关闭。")
+            ck_res = cdp.call("Network.getCookies", {"urls": cookie_urls})
+            cookies = ck_res.get("cookies") or []
+            cookie_map = {str(c.get("name")): str(c.get("value")) for c in cookies if c.get("name") and c.get("value")}
+            if plat == "netease":
+                if len(cookie_map.get("MUSIC_U", "")) >= 16:
+                    logged_in = True
+                    break
+            else:
+                has_key = any(len(cookie_map.get(k, "")) >= 8 for k in ("qm_keyst", "qqmusic_key", "p_skey", "skey"))
+                has_uin = any(bool(cookie_map.get(k)) for k in ("uin", "wxuin", "p_uin", "o_cookie", "euin"))
+                if has_key and has_uin:
+                    logged_in = True
+                    break
+            time.sleep(1.5)
+
+        if not logged_in:
+            raise PlaylistCollectorError(f"等待 {plat_zh} 扫码登录超时（{login_timeout_sec} 秒），请重试。")
+
+        print(f"[已登录] 正在从固定入口进入「{fav_zh}」并读取全量收藏曲目...", file=sys.stderr)
+        cdp.call("Page.navigate", {"url": entry_url})
+
+        page_declared_count: int | None = None
+        dom_expr = (
+            """(() => {
+                const ifr = document.getElementById('g_iframe');
+                const doc = (ifr && ifr.contentDocument) ? ifr.contentDocument : document;
+                const el = doc.getElementById('playlist-track-count') || doc.querySelector('#flag_trackCount');
+                return el ? (parseInt(el.textContent.trim(), 10) || null) : null;
+            })()"""
+            if plat == "netease"
+            else """(() => {
+                const init = window.__INITIAL_DATA__ || {};
+                const m = (document.body ? document.body.innerText : '').match(/歌曲\\s*(\\d+)/);
+                const cnt = m ? parseInt(m[1], 10) : ((init.detail && init.detail.songnum) || init.totalNum || null);
+                const euin = new URLSearchParams(location.search).get('uin') || '';
+                return { count: cnt || null, euin };
+            })()"""
+        )
+        for _ in range(12):
+            time.sleep(0.6)
+            try:
+                ev = cdp.call("Runtime.evaluate", {"expression": dom_expr, "returnByValue": True})
+                val = (ev.get("result") or {}).get("value")
+                if plat == "netease" and isinstance(val, int) and val > 0:
+                    page_declared_count = val
+                    break
+                if plat == "qq" and isinstance(val, Mapping):
+                    if val.get("euin") and "euin" not in cookie_map:
+                        cookie_map["euin"] = str(val["euin"])
+                    if isinstance(val.get("count"), int) and int(val["count"]) > 0:
+                        page_declared_count = int(val["count"])
+                        break
+            except Exception:
+                pass
+
+        cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if k and v)
+        secrets = extract_cookie_secret_tokens(cookie_header)
+    finally:
+        if cdp is not None:
+            cdp.close()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except Exception:
+                proc.kill()
+        shutil.rmtree(tmp_profile, ignore_errors=True)
+
+    # Browser & temporary profile are already wiped; now collect full tracks in memory and sanitize immediately.
+    if plat == "netease":
+        pid = resolve_netease_favorites_playlist_id("self", cookie_header=cookie_header)
+        doc = collect_netease_playlist(pid, cookie_header=cookie_header, max_tracks=max_tracks, keep_raw_title=keep_raw_title)
+    else:
+        doc = collect_qq_playlist("self", target_type="user_favorites", cookie_header=cookie_header, max_tracks=max_tracks)
+
+    doc["playlist"]["authMode"] = "browser_login"
+    return doc, secrets, page_declared_count
+
+
+def upload_collected_playlist(
+    doc: Mapping[str, Any],
+    *,
+    upload_url: str,
+    upload_token: str = "",
+    forbidden_secrets: Sequence[str] = (),
+    timeout_sec: float = 20.0,
+) -> dict[str, Any]:
+    """Upload a verified, strictly desensitized `flowset.collected-playlist/v1` JSON to a write-only receiver."""
+    assert_sanitized_payload(doc, forbidden_secrets=forbidden_secrets)
+
+    clean_url = (upload_url or "").strip().rstrip("/")
+    if not clean_url:
+        return {"ok": False, "httpStatus": None, "endpoint": "", "error": "未提供上传地址"}
+    if not urllib.parse.urlsplit(clean_url).path or urllib.parse.urlsplit(clean_url).path == "/":
+        endpoint = f"{clean_url}/api/v1/playlists"
+    elif clean_url.endswith("/api/v1/playlists"):
+        endpoint = clean_url
+    else:
+        endpoint = clean_url
+
+    raw_bytes = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+    gz_bytes = gzip.compress(raw_bytes)
+    headers: dict[str, str] = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Encoding": "gzip",
+        "Accept": "application/json",
+        "User-Agent": "FlowsetPlaylistCollector/1.1",
+    }
+    tok = (upload_token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+
+    # Always use a fresh cookie-free opener
+    opener = urllib.request.build_opener()
+    last_err = ""
+    last_status: int | None = None
+    for attempt in range(2):
+        req = urllib.request.Request(endpoint, data=gz_bytes, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                resp_body = resp.read(65536).decode("utf-8", errors="replace")
+                parsed = json.loads(resp_body) if resp_body.strip() else {}
+                if 200 <= status < 300 and parsed.get("ok", True):
+                    return {
+                        "ok": True,
+                        "httpStatus": status,
+                        "endpoint": endpoint,
+                        "receiptId": parsed.get("receiptId", ""),
+                        "status": parsed.get("status", "archived"),
+                        "response": parsed,
+                    }
+                return {
+                    "ok": False,
+                    "httpStatus": status,
+                    "endpoint": endpoint,
+                    "error": str(parsed.get("error") or f"HTTP {status}"),
+                }
+        except urllib.error.HTTPError as exc:
+            last_status = int(exc.code)
+            try:
+                err_txt = exc.read(16384).decode("utf-8", errors="replace")
+                err_doc = json.loads(err_txt) if err_txt.strip().startswith("{") else {}
+                last_err = str(err_doc.get("error") or f"HTTP {exc.code}")
+            except Exception:
+                last_err = f"HTTP {exc.code}"
+            if exc.code < 500:
+                break
+        except Exception as exc:
+            last_err = str(exc)
+        if attempt == 0:
+            time.sleep(0.6)
+
+    return {
+        "ok": False,
+        "httpStatus": last_status,
+        "endpoint": endpoint,
+        "error": last_err or "网络请求失败",
+    }
+
+
 def collect_and_export(
     *,
     raw_input: str = "",
     platform_hint: str = "",
     my_favorites: bool = False,
+    browser_login: bool = False,
+    browser_path: str | None = None,
+    login_timeout_sec: int = 300,
     from_raw_json: str | None = None,
+    delete_raw_json: bool = False,
+    page_declared_count: int | None = None,
     user_tag: str = "",
     output_json: str | Path | None = None,
     output_csv: str | Path | None = None,
@@ -1227,11 +1992,35 @@ def collect_and_export(
     delete_cookie_file: bool = False,
     max_tracks: int = 0,
     keep_raw_title: bool = False,
-) -> tuple[dict[str, Any], dict[str, str]]:
+    verify_links_sample: int | None = None,
+    upload_url: str = "",
+    upload_token: str = "",
+) -> tuple[dict[str, Any], dict[str, Any]]:
     norm_user_tag = normalize_user_tag(user_tag)
     secrets: list[str] = []
+    detected_page_count: int | None = page_declared_count
+
     if from_raw_json:
-        doc = collect_from_raw_json(from_raw_json, max_tracks=max_tracks, keep_raw_title=keep_raw_title)
+        raw_p = Path(from_raw_json)
+        try:
+            doc = collect_from_raw_json(raw_p, max_tracks=max_tracks, keep_raw_title=keep_raw_title)
+        finally:
+            if delete_raw_json and raw_p.is_file():
+                try:
+                    raw_p.unlink()
+                except OSError:
+                    pass
+    elif browser_login:
+        doc, browser_secrets, browser_page_cnt = collect_via_browser_login(
+            platform_hint,
+            max_tracks=max_tracks,
+            keep_raw_title=keep_raw_title,
+            login_timeout_sec=login_timeout_sec,
+            browser_path=browser_path,
+        )
+        secrets.extend(browser_secrets)
+        if detected_page_count is None:
+            detected_page_count = browser_page_cnt
     else:
         target = parse_playlist_input(raw_input, platform_hint=platform_hint, my_favorites=my_favorites)
         platform = target["platform"]
@@ -1268,6 +2057,14 @@ def collect_and_export(
     else:
         doc.setdefault("userTag", None)
 
+    verify_collection_completeness(doc, page_declared_count=detected_page_count, max_tracks=max_tracks)
+    eff_sample = (
+        (0 if from_raw_json else DEFAULT_LINK_VERIFY_SAMPLE)
+        if verify_links_sample is None
+        else max(0, int(verify_links_sample))
+    )
+    verify_track_links(doc, sample_size=eff_sample)
+
     base_dir = Path(output_dir) if output_dir else (Path(__file__).resolve().parents[1] / "exports")
     effective_tag = str(doc.get("userTag") or "").strip()
     core_slug = f"{doc['platform']}_{_safe_filename_slug(doc['playlist']['name'])}_{doc['playlist']['id']}"
@@ -1276,21 +2073,36 @@ def collect_and_export(
     csv_p = Path(output_csv) if output_csv else ((json_p.with_suffix(".csv")) if export_csv_flag else None)
     txt_p = Path(output_txt) if output_txt else ((json_p.with_suffix(".txt")) if export_txt_flag else None)
 
-    paths = export_collected_playlist(
-        doc,
-        json_path=json_p,
-        csv_path=csv_p,
-        txt_path=txt_p,
-        forbidden_secrets=secrets,
+    paths: dict[str, Any] = dict(
+        export_collected_playlist(
+            doc,
+            json_path=json_p,
+            csv_path=csv_p,
+            txt_path=txt_p,
+            forbidden_secrets=secrets,
+        )
     )
+
+    eff_upload_url = (upload_url or os.environ.get("FLOWSET_UPLOAD_URL") or "").strip()
+    eff_upload_token = (upload_token or os.environ.get("FLOWSET_UPLOAD_TOKEN") or "").strip()
+    if eff_upload_url:
+        up_res = upload_collected_playlist(
+            doc,
+            upload_url=eff_upload_url,
+            upload_token=eff_upload_token,
+            forbidden_secrets=secrets,
+        )
+        paths["upload_ok"] = bool(up_res.get("ok"))
+        paths["upload"] = up_res
+
     return doc, paths
 
 
 def _run_interactive_wizard() -> int:
-    print("=" * 64)
+    print("=" * 68)
     print("  Flowset 收藏歌单采集与脱敏导出工具（支持 网易云音乐 / QQ 音乐）")
-    print("  隐私承诺：默认免登录拉取；导出文件严格脱敏，不含任何账号与 Cookie")
-    print("=" * 64)
+    print("  隐私承诺：无需把私密歌单改公开；本地即时脱敏，绝不保存或回传任何 Cookie")
+    print("=" * 68)
     raw_tag = input("\n1. 请输入你的称呼或测试代号（如 alex、小王，仅用于给文件命名区分，直接回车默认 friend）：\n> ").strip()
     try:
         user_tag = normalize_user_tag(raw_tag or "friend")
@@ -1298,29 +2110,53 @@ def _run_interactive_wizard() -> int:
         print(f"\n[错误] {exc}", file=sys.stderr)
         return 1
 
-    raw = input("\n2. 请直接粘贴【歌单分享链接 / 分享文案 / 个人主页链接】后回车：\n> ").strip()
-    if not raw:
-        print("未输入任何内容，已退出。")
-        return 1
+    mode = input(
+        "\n2. 请选择采集方式：\n"
+        "   [1] 打开【网易云音乐】网页扫码登录，自动采集「我喜欢的音乐」（推荐，无需复制链接）\n"
+        "   [2] 打开【QQ 音乐】网页扫码登录，自动采集「我喜欢」（推荐，无需复制链接）\n"
+        "   [3] 降级兜底：粘贴歌单分享链接 / 个人主页链接拉取\n"
+        "请输入 1 / 2 / 3（直接回车默认 1）> "
+    ).strip() or "1"
 
     try:
-        doc, paths = collect_and_export(raw_input=raw, user_tag=user_tag, export_csv_flag=False, export_txt_flag=False)
-    except PlaylistAuthRequiredError as exc:
-        print(f"\n[提示] {exc}")
-        ans = input("\n是否现在粘贴本地浏览器 Cookie 临时授权拉取？(y/N) > ").strip().lower()
-        if ans not in ("y", "yes", "1", "是"):
-            return 2
-        try:
+        if mode in ("1", "2"):
+            plat = "netease" if mode == "1" else "qq"
             doc, paths = collect_and_export(
-                raw_input=raw,
+                platform_hint=plat,
+                browser_login=True,
                 user_tag=user_tag,
-                prompt_cookie=True,
                 export_csv_flag=False,
                 export_txt_flag=False,
             )
-        except PlaylistCollectorError as exc2:
-            print(f"\n[错误] {exc2}", file=sys.stderr)
-            return 2
+        else:
+            raw = input("\n请直接粘贴【歌单分享链接 / 分享文案 / 个人主页链接】后回车：\n> ").strip()
+            if not raw:
+                print("未输入任何内容，已退出。")
+                return 1
+            try:
+                doc, paths = collect_and_export(raw_input=raw, user_tag=user_tag, export_csv_flag=False, export_txt_flag=False)
+            except PlaylistAuthRequiredError as exc:
+                print(f"\n[提示] {exc}")
+                ans = input("\n是否改为打开网页扫码登录采集（输入 b）或本地粘贴 Cookie（输入 c）？(b/c/N) > ").strip().lower()
+                if ans == "b":
+                    plat_guess = "qq" if "qq.com" in raw.lower() else "netease"
+                    doc, paths = collect_and_export(
+                        platform_hint=plat_guess,
+                        browser_login=True,
+                        user_tag=user_tag,
+                        export_csv_flag=False,
+                        export_txt_flag=False,
+                    )
+                elif ans in ("c", "y", "yes", "1", "是"):
+                    doc, paths = collect_and_export(
+                        raw_input=raw,
+                        user_tag=user_tag,
+                        prompt_cookie=True,
+                        export_csv_flag=False,
+                        export_txt_flag=False,
+                    )
+                else:
+                    return 2
     except PlaylistCollectorError as exc:
         print(f"\n[错误] {exc}", file=sys.stderr)
         return 1
@@ -1329,9 +2165,12 @@ def _run_interactive_wizard() -> int:
     return 0
 
 
-def _print_receipt(doc: Mapping[str, Any], paths: Mapping[str, str]) -> None:
+def _print_receipt(doc: Mapping[str, Any], paths: Mapping[str, Any]) -> None:
     pl = doc["playlist"]
     sm = doc["summary"]
+    ver = pl.get("verification") or {}
+    comp = ver.get("completeness") or {}
+    lchk = ver.get("linkSpotCheck") or {}
     plat_zh = "网易云音乐" if doc["platform"] == "netease" else "QQ 音乐"
     utag = doc.get("userTag")
     tag_part = f" | 用户标识：{utag}" if utag else ""
@@ -1341,35 +2180,63 @@ def _print_receipt(doc: Mapping[str, Any], paths: Mapping[str, str]) -> None:
         f"  曲目数：{sm['totalTracks']} 首（当前平台可播 {sm['playableTracks']} 首 / 灰歌或下架 {sm['unavailableTracks']} 首）"
         f" | 独立歌手：{sm['uniqueArtistCount']} 位"
     )
+    if comp:
+        page_str = f"页面总数 {comp['pageDeclaredCount']} / " if comp.get("pageDeclaredCount") is not None else ""
+        comp_mark = "通过" if comp.get("isComplete") else f"差异 {comp.get('missingCount', 0)} 首"
+        print(f"  完整性校验：{comp_mark}（{page_str}接口声明 {comp.get('apiDeclaredCount')} 首 / 实抓 {comp.get('exportedTrackCount')} 首）")
+    if lchk and lchk.get("status") != "skipped":
+        print(
+            f"  直达链接校验：格式合法 {lchk.get('formatValidCount')}/{lchk.get('totalTracks')} 首"
+            f" | 在线抽检 {lchk.get('reachableCount')}/{lchk.get('sampledCount')} 首可达"
+        )
     for w in pl.get("warnings") or []:
         print(f"  注意：{w}")
     if "csv" in paths:
         print(f"  附加 CSV ：{Path(paths['csv']).resolve()}")
     if "txt" in paths:
         print(f"  附加 TXT ：{Path(paths['txt']).resolve()}")
-    print("-" * 64)
-    print("  [请回传此文件] 请将下面这【1 个标准 JSON 文件】发回给邀请你的朋友：")
-    print(f"  -> {json_abs}")
-    print("  （自动隐私核验已通过：不包含任何账号 UIN/UID、昵称或 Cookie 凭据，可放心发送）")
-    print("-" * 64)
+    print("-" * 68)
+    upload_info = paths.get("upload")
+    if isinstance(upload_info, Mapping) and upload_info.get("ok"):
+        rcpt = upload_info.get("receiptId") or "ok"
+        print(f"  [自动回传成功] 已通过脱敏校验并加密自动回传至接收端（回执号：{rcpt}）！")
+        print("  -> 你无需再手动发回 JSON 文件；本地脱敏备份保存在：")
+        print(f"     {json_abs}")
+    else:
+        if isinstance(upload_info, Mapping) and not upload_info.get("ok"):
+            print(f"  [自动回传未完成 -> 已自动降级为本地保存] 原因：{upload_info.get('error')}")
+        print("  [请回传此文件] 请将下面这【1 个标准 JSON 文件】发回给邀请你的朋友：")
+        print(f"  -> {json_abs}")
+    print("  （自动隐私核验已通过：不包含任何账号 UIN/UID、昵称或 Cookie 凭据）")
+    print("-" * 68)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="抓取并脱敏导出网易云音乐 / QQ 音乐收藏歌单（标准库零依赖，输出单个标准 flowset.collected-playlist/v1 JSON）。"
+        description="抓取并脱敏导出网易云音乐 / QQ 音乐收藏歌单（标准库零依赖，支持网页扫码直采、完整性与链接校验及自动回传）。"
     )
-    p.add_argument("input", nargs="?", default="", help="歌单分享链接、带链接的手机分享文案、个人主页链接或纯数字歌单 ID")
+    p.add_argument("input", nargs="?", default="", help="可选（降级兜底模式）：歌单分享链接、分享文案、个人主页链接或纯数字歌单 ID")
     p.add_argument("--user-tag", "--user", dest="user_tag", default="", help="测试用户标识（简短昵称或代号，如 alex、小王，写入 JSON 并作为文件名前缀）")
-    p.add_argument("--platform", choices=["netease", "qq"], default="", help="显式指定平台（输入纯数字 ID 或 --my-favorites 时必填）")
+    p.add_argument("--platform", choices=["netease", "qq"], default="", help="指定平台（--browser-login、纯数字 ID 或 --my-favorites 时使用）")
+    p.add_argument("--browser-login", action="store_true", help="推荐：弹出独立浏览器打开网页界面请用户扫码登录，自动进入「我喜欢的音乐 / 我喜欢」全量采集并销毁临时会话")
+    p.add_argument("--browser-path", default=None, help="可选：显式指定本机 Chrome / Edge 可执行文件路径")
+    p.add_argument("--login-timeout", type=int, default=300, help="等待网页扫码登录的超时秒数（默认 300）")
+    p.add_argument("--print-browser-js", choices=["netease", "qq"], default=None, help="输出供 Agent 浏览器工具在已登录页面执行的只读全量提取与前端脱敏 JS 脚本")
     p.add_argument("--my-favorites", action="store_true", help="配合本地 Cookie 直接抓取当前登录账号的「我喜欢的音乐 / 我喜欢」")
-    p.add_argument("--from-raw-json", default=None, help="离线模式：读取本地已保存的原始歌单接口 JSON 并脱敏转换为标准格式")
+    p.add_argument("--from-raw-json", default=None, help="读取本地临时原始歌单 JSON 并脱敏转换为标准格式")
+    p.add_argument("--delete-raw-json", action="store_true", help="读取 --from-raw-json 后立即自动删除该临时文件")
+    p.add_argument("--page-total", type=int, default=None, help="可选：传入网页界面可见的歌单曲目总数以执行跨源完整性比对")
     p.add_argument("-o", "--output", default=None, help="指定输出的标准化 JSON 文件路径（默认输出到 exports/ 目录）")
     p.add_argument("--output-dir", default=None, help="指定默认输出目录（未传 -o 时生效）")
     p.add_argument("--csv", nargs="?", const="__AUTO__", default=None, help="可选：额外导出 UTF-8-BOM CSV 表格")
     p.add_argument("--txt", nargs="?", const="__AUTO__", default=None, help="可选：额外导出 `歌名 - 歌手` 纯文本清单")
-    p.add_argument("--prompt-cookie", action="store_true", help="私密歌单本地安全授权：在终端交互粘贴 Cookie（不进命令历史、不落盘）")
-    p.add_argument("--cookie-file", default=None, help="私密歌单本地安全授权：从本地临时文件读取 Cookie / Copy-as-cURL 文本")
+    p.add_argument("--prompt-cookie", action="store_true", help="降级备选：在终端交互粘贴 Cookie（不进命令历史、不落盘）")
+    p.add_argument("--cookie-file", default=None, help="降级备选：从本地临时文件读取 Cookie / Copy-as-cURL 文本")
     p.add_argument("--delete-cookie-file", action="store_true", help="读取 --cookie-file 后立即自动删除该临时凭据文件")
+    p.add_argument("--verify-links", type=int, default=None, metavar="N", help="在线抽检 N 首歌曲直达链接可用性（默认在线采集抽检 5 首，传 0 跳过在线抽检）")
+    p.add_argument("--no-verify-links", action="store_true", help="跳过歌曲直达链接的在线 HTTP 抽检（仅校验 URL 格式）")
+    p.add_argument("--upload-url", default="", help="可选：只写接收端 HTTPS 地址（采集脱敏后自动回传，失败自动降级保留本地 JSON）")
+    p.add_argument("--upload-token", default="", help="可选：随朋友邀请 Prompt 下发的可吊销只写上传口令（绝不硬编码入库）")
     p.add_argument("--max-tracks", type=int, default=0, help="最多导出前 N 首（默认 0 表示拉取全量曲目）")
     p.add_argument("--keep-raw-title", action="store_true", help="保留网易云红心歌单标题中的原始昵称前缀（默认自动脱敏为「我喜欢的音乐」）")
     return p
@@ -1388,12 +2255,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_interactive_wizard()
 
     args = build_arg_parser().parse_args(raw_argv)
+    if args.print_browser_js:
+        print(build_browser_extract_js(args.print_browser_js))
+        return 0
+
+    verify_sample = 0 if args.no_verify_links else args.verify_links
     try:
         doc, paths = collect_and_export(
             raw_input=args.input,
             platform_hint=args.platform,
             my_favorites=bool(args.my_favorites),
+            browser_login=bool(args.browser_login),
+            browser_path=args.browser_path,
+            login_timeout_sec=int(args.login_timeout or 300),
             from_raw_json=args.from_raw_json,
+            delete_raw_json=bool(args.delete_raw_json),
+            page_declared_count=args.page_total,
             user_tag=args.user_tag,
             output_json=args.output,
             output_csv=None if args.csv in (None, "__AUTO__") else args.csv,
@@ -1406,6 +2283,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             delete_cookie_file=bool(args.delete_cookie_file),
             max_tracks=int(args.max_tracks or 0),
             keep_raw_title=bool(args.keep_raw_title),
+            verify_links_sample=verify_sample,
+            upload_url=args.upload_url,
+            upload_token=args.upload_token,
         )
     except PlaylistCollectorError as exc:
         print(f"[采集失败] {exc}", file=sys.stderr)
